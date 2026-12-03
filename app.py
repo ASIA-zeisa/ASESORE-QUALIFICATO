@@ -211,7 +211,7 @@ EXAM_CONFIG.update({
     184: "off",
     185: "off",
     186: "off",
-    187: "on",
+    187: "off",
     188: "off",
     189: "off",
     190: "off",
@@ -524,6 +524,80 @@ HTML = r'''<!doctype html>
       white-space: pre-wrap;
     }
 
+
+    /* Soundwave: presentación enriquecida de las explicaciones */
+    .answer-text.markdown-rendered {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.55;
+    }
+
+    .answer-text.markdown-rendered > :first-child { margin-top: 0; }
+    .answer-text.markdown-rendered > :last-child { margin-bottom: 0; }
+    .answer-text.markdown-rendered p { margin: 0.5rem 0; }
+    .answer-text.markdown-rendered h1,
+    .answer-text.markdown-rendered h2,
+    .answer-text.markdown-rendered h3 {
+      margin: 1rem 0 0.5rem;
+      line-height: 1.25;
+    }
+    .answer-text.markdown-rendered h1 { font-size: 1.4rem; }
+    .answer-text.markdown-rendered h2 { font-size: 1.2rem; }
+    .answer-text.markdown-rendered h3 { font-size: 1.08rem; }
+    .answer-text.markdown-rendered ul,
+    .answer-text.markdown-rendered ol { padding-left: 1.5rem; }
+    .answer-text.markdown-rendered pre {
+      white-space: pre;
+      overflow-x: auto;
+      padding: 0.75rem;
+      background: #eef1f6;
+      border-radius: 6px;
+    }
+    .answer-text.markdown-rendered code {
+      overflow-wrap: normal;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.92em;
+    }
+    .answer-text.markdown-rendered img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+      margin: 1rem auto;
+      border-radius: 6px;
+    }
+    .answer-text.markdown-rendered table {
+      display: block;
+      max-width: 100%;
+      overflow-x: auto;
+      border-collapse: collapse;
+      margin: 0.75rem 0;
+    }
+    .answer-text.markdown-rendered th,
+    .answer-text.markdown-rendered td {
+      border: 1px solid #d4d9e2;
+      padding: 0.4rem 0.55rem;
+    }
+    .answer-text.markdown-rendered .mermaid {
+      display: block;
+      max-width: 100%;
+      overflow-x: auto;
+      margin: 0.75rem 0;
+      text-align: center;
+    }
+    .answer-text.markdown-rendered .mermaid svg {
+      max-width: 100%;
+      height: auto;
+    }
+    .answer-text.markdown-rendered .mermaid.mermaid-fallback {
+      white-space: pre-wrap;
+      text-align: left;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 0.85rem;
+      padding: 0.75rem;
+      background: #fff3f1;
+      border-radius: 6px;
+    }
+
     .answer-image {
       display: block;
       max-width: 100%;
@@ -549,6 +623,19 @@ HTML = r'''<!doctype html>
       }
     }
   </style>
+
+
+  <!-- Soundwave: Markdown, saneamiento HTML y diagramas Mermaid -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/15.0.12/marked.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js" defer></script>
+  <script type="module">
+    window.profeBotMermaidReady = import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs')
+      .then((module) => {
+        const mermaid = module.default;
+        mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'default' });
+        return mermaid;
+      });
+  </script>
 
   <script>
     window.MathJax = {
@@ -633,6 +720,80 @@ HTML = r'''<!doctype html>
       preguntaEl.disabled = limit === 0;
     });
 
+
+    // Soundwave: los textos del Excel siguen llegando sin transformar desde Flask.
+    // Esta función interpreta Markdown exclusivamente en el navegador.
+    function renderMarkdownBlocks(root) {
+      if (!window.marked || !window.DOMPurify) {
+        console.warn('No se pudo cargar Marked o DOMPurify; se conserva el texto original.');
+        return;
+      }
+
+      for (const element of root.querySelectorAll('.answer-text')) {
+        const original = element.textContent;
+        const mathPieces = [];
+        // Protege LaTeX para que Markdown no elimine las barras de \\( y \\[.
+        const protectedText = original.replace(
+          /(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$[^\n$]+\$)/g,
+          (piece) => {
+            const token = `PROFEBOTMATHTOKEN${mathPieces.length}ENDTOKEN`;
+            mathPieces.push(piece);
+            return token;
+          }
+        );
+
+        const html = window.marked.parse(protectedText, { gfm: true, breaks: true });
+        element.innerHTML = window.DOMPurify.sanitize(html);
+
+        // Restaura las fórmulas como texto, sin permitir que se inyecte HTML.
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          node.textContent = node.textContent.replace(
+            /PROFEBOTMATHTOKEN(\d+)ENDTOKEN/g,
+            (whole, number) => mathPieces[Number(number)] ?? whole
+          );
+        }
+        element.classList.add('markdown-rendered');
+      }
+    }
+
+    async function renderMermaidDiagrams(root) {
+      const diagrams = [];
+      for (const code of root.querySelectorAll('pre > code.language-mermaid, pre > code.lang-mermaid')) {
+        const pre = code.parentElement;
+        const diagram = document.createElement('div');
+        const source = code.textContent;
+        diagram.className = 'mermaid';
+        diagram.textContent = source;
+        pre.replaceWith(diagram);
+        diagrams.push({ element: diagram, source });
+      }
+      if (!diagrams.length) return;
+
+      try {
+        const mermaid = await window.profeBotMermaidReady;
+        await mermaid.run({ nodes: diagrams.map((item) => item.element) });
+      } catch (error) {
+        console.error('No se pudo dibujar un diagrama Mermaid:', error);
+        for (const item of diagrams) {
+          if (!item.element.querySelector('svg')) {
+            item.element.classList.add('mermaid-fallback');
+            item.element.textContent = item.source;
+          }
+        }
+      }
+    }
+
+    async function renderRichAnswer(root) {
+      renderMarkdownBlocks(root);
+      await renderMermaidDiagrams(root);
+      // MathJax ya estaba disponible; conservamos su renderizado dinámico.
+      if (window.MathJax && window.MathJax.typesetPromise) {
+        await window.MathJax.typesetPromise([root]);
+      }
+    }
+
     form.addEventListener('submit', async event => {
       event.preventDefault();
 
@@ -655,9 +816,7 @@ HTML = r'''<!doctype html>
 
         answer.innerHTML = body;
 
-        if (window.MathJax && window.MathJax.typesetPromise) {
-          await window.MathJax.typesetPromise([answer]);
-        }
+        await renderRichAnswer(answer);
       } catch (error) {
         answer.innerHTML =
           '<p class="error">No fue posible comunicarse con el servidor.</p>';
