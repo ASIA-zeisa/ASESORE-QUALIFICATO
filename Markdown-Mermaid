@@ -1,0 +1,115 @@
+        element.innerHTML = window.DOMPurify.sanitize(html);
+
+        // Restaura las fórmulas como texto, sin permitir que se inyecte HTML.
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          node.textContent = node.textContent.replace(
+            /PROFEBOTMATHTOKEN(\d+)ENDTOKEN/g,
+            (whole, number) => mathPieces[Number(number)] ?? whole
+          );
+        }
+        element.classList.add('markdown-rendered');
+      }
+    }
+
+    async function renderMermaidDiagrams(root) {
+      const diagrams = [];
+      for (const code of root.querySelectorAll('pre > code.language-mermaid, pre > code.lang-mermaid')) {
+        const pre = code.parentElement;
+        const diagram = document.createElement('div');
+        const source = code.textContent;
+        diagram.className = 'mermaid';
+        diagram.textContent = source;
+        pre.replaceWith(diagram);
+        diagrams.push({ element: diagram, source });
+      }
+      if (!diagrams.length) return;
+
+      try {
+        const mermaid = await window.profeBotMermaidReady;
+        await mermaid.run({ nodes: diagrams.map((item) => item.element) });
+      } catch (error) {
+        console.error('No se pudo dibujar un diagrama Mermaid:', error);
+        for (const item of diagrams) {
+          if (!item.element.querySelector('svg')) {
+            item.element.classList.add('mermaid-fallback');
+            item.element.textContent = item.source;
+          }
+        }
+      }
+    }
+
+    async function renderRichAnswer(root) {
+      renderMarkdownBlocks(root);
+      await renderMermaidDiagrams(root);
+      // MathJax ya estaba disponible; conservamos su renderizado dinámico.
+      if (window.MathJax && window.MathJax.typesetPromise) {
+        await window.MathJax.typesetPromise([root]);
+      }
+    }
+'''
+
+
+def patch_app(text: str) -> str:
+    if '/* Soundwave: presentación enriquecida' in text:
+        raise ValueError('Este app.py ya tiene aplicado el parche de Soundwave.')
+    if 'HTML = r\'\'\'' not in text or 'ANSWER_FRAGMENT = r\'\'\'' not in text:
+        raise ValueError('No se encontró el HTML esperado en app.py; no se aplicó ningún cambio.')
+
+    # Solo se modifica el literal HTML, NO el código Python de Flask.
+    start = text.index("HTML = r'''")
+    end = text.index("'''", start + len("HTML = r'''"))
+    head = text[:start]
+    html = text[start:end]
+    tail = text[end:]
+
+    css_anchor = '    .answer-image {'
+    if html.count(css_anchor) != 1:
+        raise ValueError('No se encontró la sección CSS de imágenes.')
+    html = html.replace(css_anchor, CSS + '\n' + css_anchor, 1)
+
+    script_anchor = '  <script>\n    window.MathJax = {'
+    if html.count(script_anchor) != 1:
+        raise ValueError('No se encontró la inicialización de MathJax.')
+    html = html.replace(script_anchor, LIBRARIES + '\n' + script_anchor, 1)
+
+    js_anchor = "    form.addEventListener('submit', async event => {"
+    if html.count(js_anchor) != 1:
+        raise ValueError('No se encontró el evento de envío de preguntas.')
+    html = html.replace(js_anchor, RENDER_FUNCTIONS + '\n' + js_anchor, 1)
+
+    old = '''        if (window.MathJax && window.MathJax.typesetPromise) {
+          await window.MathJax.typesetPromise([answer]);
+        }'''
+    if html.count(old) != 1:
+        raise ValueError('No se encontró la llamada original a MathJax para reemplazarla.')
+    html = html.replace(old, '        await renderRichAnswer(answer);', 1)
+
+    result = head + html + tail
+    ast.parse(result)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Añade Markdown y Mermaid a app.py sin cambiar la lógica de ProfeBot.')
+    parser.add_argument('--archivo', default='app.py', help='Ruta del app.py actual; predeterminado: app.py')
+    args = parser.parse_args()
+    path = Path(args.archivo)
+    if not path.is_file():
+        raise SystemExit(f'No existe: {path}')
+    before = path.read_text(encoding='utf-8')
+    after = patch_app(before)
+    backup = path.with_name(path.stem + '_antes_soundwave' + path.suffix)
+    if backup.exists():
+        raise SystemExit(f'Ya existe la copia de seguridad {backup}; no se sobrescribió nada.')
+    shutil.copy2(path, backup)
+    path.write_text(after, encoding='utf-8')
+    print('Presentación actualizada: Markdown + Mermaid + MathJax')
+    print(f'Archivo modificado: {path}')
+    print(f'Archivo de respaldo: {backup}')
+    print('Excel, rutas Flask, configuraciones y Pinecone permanecen intactos.')
+
+
+if __name__ == '__main__':
+    main()
