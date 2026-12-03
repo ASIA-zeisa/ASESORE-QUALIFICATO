@@ -3,3 +3,5 @@ gunicorn
 pinecone==9.1.0
 python-dotenv
 typing-extensions
+google-auth>=2.30,<3
+requests>=2.31,<3
