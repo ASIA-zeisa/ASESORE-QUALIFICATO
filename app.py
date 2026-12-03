@@ -1,5 +1,17 @@
 import hashlib
 import os
+import json
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from functools import lru_cache
+from urllib.parse import quote
+
+import requests
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2 import service_account
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 import re
 from itertools import product
 from urllib.parse import urlparse
@@ -18,6 +30,15 @@ load_dotenv()
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 PINECONE_INDEX = os.getenv("PINECONE_INDEX", "asesor1")
 PINECONE_NAMESPACE = os.getenv("PINECONE_NAMESPACE", "preguntas")
+
+# STARSCREAM_RATINGS_V1: Google Sheets solo para calificaciones.
+GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+GOOGLE_SHEETS_ID = os.getenv("GOOGLE_SHEETS_ID", "").strip()
+GOOGLE_SHEETS_TAB = os.getenv("GOOGLE_SHEETS_TAB", "Calificaciones").strip()
+RATINGS_SECRET_KEY = os.getenv("RATINGS_SECRET_KEY", "").strip()
+RATINGS_ENABLED = bool(
+    GOOGLE_SERVICE_ACCOUNT_JSON and GOOGLE_SHEETS_ID and RATINGS_SECRET_KEY
+)
 
 if not PINECONE_API_KEY:
     raise RuntimeError("Falta la variable de entorno PINECONE_API_KEY.")
@@ -255,6 +276,75 @@ SECTION_CONFIG = {
 pc = Pinecone(api_key=PINECONE_API_KEY)
 index = pc.Index(PINECONE_INDEX)
 app = Flask(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Starscream: valoraciones -> Google Sheets (sin tocar Pinecone)
+# ---------------------------------------------------------------------------
+
+RATING_TOKEN_SALT = "profebot-ratings-v1"
+_GOOGLE_TOKEN_LOCK = threading.Lock()
+
+
+def firmar_pregunta(examen: str, seccion: str, pregunta: str, vector_id: str) -> str:
+    serializer = URLSafeTimedSerializer(RATINGS_SECRET_KEY, salt=RATING_TOKEN_SALT)
+    return serializer.dumps({
+        "examen": examen,
+        "seccion": seccion,
+        "pregunta": pregunta,
+        "vector_id": vector_id,
+    })
+
+
+@lru_cache(maxsize=1)
+def google_credentials():
+    # La clave JSON se configura solo en Render, nunca se sube a GitHub.
+    info = json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
+    return service_account.Credentials.from_service_account_info(
+        info,
+        scopes=["https://www.googleapis.com/auth/spreadsheets"],
+    )
+
+
+def guardar_calificacion_google(datos: dict, calificacion: int) -> None:
+    credentials = google_credentials()
+    with _GOOGLE_TOKEN_LOCK:
+        if not credentials.valid:
+            credentials.refresh(GoogleAuthRequest())
+        access_token = credentials.token
+
+    fecha_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    fila = [
+        fecha_utc,
+        str(datos["examen"]),
+        str(datos["seccion"]),
+        str(datos["pregunta"]),
+        int(calificacion),
+        str(datos["vector_id"]),
+        uuid.uuid4().hex,
+    ]
+    tab_escapada = GOOGLE_SHEETS_TAB.replace("'", "''")
+    rango = f"'{tab_escapada}'!A:G"
+    url = (
+        f"https://sheets.googleapis.com/v4/spreadsheets/{quote(GOOGLE_SHEETS_ID, safe='')}"
+        f"/values/{quote(rango, safe='')}:append"
+    )
+    parametros = {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"}
+    cabeceras = {"Authorization": f"Bearer {access_token}"}
+    cuerpo = {"majorDimension": "ROWS", "values": [fila]}
+
+    # Reintentos cortos cuando Google informa saturación temporal.
+    for intento in range(3):
+        respuesta = requests.post(
+            url, params=parametros, headers=cabeceras, json=cuerpo, timeout=12
+        )
+        if respuesta.status_code in (429, 500, 502, 503, 504) and intento < 2:
+            time.sleep(1.5 * (2 ** intento))
+            continue
+        respuesta.raise_for_status()
+        return
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +696,22 @@ HTML = r'''<!doctype html>
       border-radius: 6px;
     }
 
+
+    /* Starscream: calificador visual de 1 a 10 estrellas */
+    .rating-widget { margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid #d4d9e2; }
+    .rating-question { font-weight: 600; text-align: center; margin: 0.4rem 0 0.8rem; }
+    .rating-stars { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 2px; }
+    .rating-star {
+      background: transparent; border: 0; color: #bbc2cb; padding: 4px 0;
+      font-size: clamp(1.25rem, 4vw, 2rem); line-height: 1.2;
+      border-radius: 4px; cursor: pointer;
+    }
+    .rating-star.active { color: #e3a300; }
+    .rating-star:hover:not(:disabled), .rating-star:focus-visible { background: #fff2c8; }
+    .rating-star:disabled { cursor: default; opacity: 0.85; }
+    .rating-status { text-align: center; color: #555; font-size: 0.88rem; min-height: 1.4em; }
+    .rating-send { display: block; max-width: 260px; margin: 0.5rem auto 0; }
+
     .error {
       color: #9f1d1d;
     }
@@ -794,6 +900,73 @@ HTML = r'''<!doctype html>
       }
     }
 
+
+    // Starscream: el navegador muestra las estrellas; Render envía las valoraciones.
+    function prepararCalificador(root) {
+      const widget = root.querySelector('.rating-widget');
+      if (!widget) return;
+
+      const estrellas = [...widget.querySelectorAll('.rating-star')];
+      const enviar = widget.querySelector('.rating-send');
+      const mensaje = widget.querySelector('.rating-status');
+      const clave = `profebot-calificada:${widget.dataset.questionId}`;
+      let seleccion = 0;
+      let enviando = false;
+
+      function mostrarSeleccion(valor) {
+        estrellas.forEach((estrella, i) => {
+          const activa = i < valor;
+          estrella.classList.toggle('active', activa);
+          estrella.textContent = activa ? '★' : '☆';
+          estrella.setAttribute('aria-pressed', String(i + 1 === valor));
+        });
+      }
+
+      try {
+        if (window.localStorage.getItem(clave) === '1') {
+          estrellas.forEach(estrella => estrella.disabled = true);
+          enviar.disabled = true;
+          mensaje.textContent = 'Ya calificaste esta explicación desde este navegador.';
+          return;
+        }
+      } catch (_e) { /* El navegador puede bloquear localStorage. */ }
+
+      estrellas.forEach(estrella => {
+        estrella.addEventListener('click', () => {
+          if (enviando) return;
+          seleccion = Number(estrella.dataset.score);
+          mostrarSeleccion(seleccion);
+          enviar.disabled = false;
+          mensaje.textContent = `${seleccion} de 10 estrellas`;
+        });
+      });
+
+      enviar.addEventListener('click', async () => {
+        if (!seleccion || enviando) return;
+        enviando = true;
+        enviar.disabled = true;
+        mensaje.textContent = 'Guardando tu calificación...';
+        try {
+          const respuesta = await fetch('/calificar', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: widget.dataset.ratingToken, calificacion: seleccion })
+          });
+          const datos = await respuesta.json().catch(() => ({}));
+          if (!respuesta.ok) throw new Error(datos.error || 'No se pudo guardar la calificación.');
+
+          try { window.localStorage.setItem(clave, '1'); } catch (_e) {}
+          estrellas.forEach(estrella => estrella.disabled = true);
+          mensaje.textContent = '¡Gracias! Tu calificación quedó registrada.';
+        } catch (error) {
+          mensaje.textContent = error.message || 'Error al guardar. Inténtalo nuevamente.';
+          enviar.disabled = false;
+        } finally {
+          enviando = false;
+        }
+      });
+    }
+
     form.addEventListener('submit', async event => {
       event.preventDefault();
 
@@ -815,6 +988,7 @@ HTML = r'''<!doctype html>
         }
 
         answer.innerHTML = body;
+        prepararCalificador(answer);
 
         await renderRichAnswer(answer);
       } catch (error) {
@@ -867,6 +1041,22 @@ ANSWER_FRAGMENT = r'''
       alt="Imagen explicativa {{ loop.index }}">
   </div>
 {% endfor %}
+
+{% if rating_token %}
+  <section class="rating-widget"
+           data-rating-token="{{ rating_token }}"
+           data-question-id="{{ vector_id }}">
+    <p class="rating-question">¿Qué tan útil te resultó esta explicación?</p>
+    <div class="rating-stars" role="group" aria-label="Calificación de 1 a 10 estrellas">
+      {% for puntuacion in range(1, 11) %}
+        <button type="button" class="rating-star" data-score="{{ puntuacion }}"
+                aria-label="{{ puntuacion }} de 10 estrellas" aria-pressed="false">☆</button>
+      {% endfor %}
+    </div>
+    <p class="rating-status" role="status">Selecciona de 1 a 10 estrellas.</p>
+    <button type="button" class="rating-send" disabled>Enviar calificación</button>
+  </section>
+{% endif %}
 '''
 
 
@@ -931,7 +1121,55 @@ def preguntar():
         ANSWER_FRAGMENT,
         metadata=metadata,
         imagenes_url=imagenes_url,
+        rating_token=(
+            firmar_pregunta(examen, seccion, pregunta_num, _vector_id)
+            if RATINGS_ENABLED else None
+        ),
+        vector_id=_vector_id,
     )
+
+
+
+
+@app.route("/calificar", methods=["POST"])
+def calificar():
+    if not RATINGS_ENABLED:
+        return {"error": "La recepción de calificaciones no está configurada."}, 503
+
+    if not request.is_json or request.content_length is not None and request.content_length > 4096:
+        return {"error": "Solicitud no válida."}, 400
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return {"error": "Solicitud no válida."}, 400
+
+    token = payload.get("token")
+    valor = payload.get("calificacion")
+    if not isinstance(token, str) or not isinstance(valor, int) or isinstance(valor, bool):
+        return {"error": "Datos de calificación no válidos."}, 400
+    if valor < 1 or valor > 10:
+        return {"error": "La calificación debe estar entre 1 y 10."}, 400
+
+    try:
+        datos = URLSafeTimedSerializer(
+            RATINGS_SECRET_KEY, salt=RATING_TOKEN_SALT
+        ).loads(token, max_age=3600)
+    except (BadSignature, SignatureExpired):
+        return {"error": "La consulta venció. Abre la pregunta nuevamente."}, 400
+
+    if not isinstance(datos, dict) or not all(
+        isinstance(datos.get(k), str) and datos[k]
+        for k in ("examen", "seccion", "pregunta", "vector_id")
+    ):
+        return {"error": "Identificador de pregunta no válido."}, 400
+
+    try:
+        guardar_calificacion_google(datos, valor)
+    except Exception:
+        app.logger.exception("No se pudo guardar la calificación en Google Sheets")
+        return {"error": "No se pudo registrar la calificación. Inténtalo de nuevo."}, 503
+
+    return {"ok": True}, 200
 
 
 # ---------------------------------------------------------------------------
