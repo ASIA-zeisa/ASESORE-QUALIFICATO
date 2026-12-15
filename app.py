@@ -496,6 +496,9 @@ def obtener_urls_imagenes(metadata: dict) -> list[str]:
 
     # Opción local:
     # Una o varias imágenes dentro de static/, separadas por salto de línea o por |
+        if urls:
+        return valores_unicos(urls)
+
     for referencia in dividir_referencias_imagenes(metadata.get("imagen_archivo", "")):
         ruta = referencia.replace("\\", "/").lstrip("/")
 
