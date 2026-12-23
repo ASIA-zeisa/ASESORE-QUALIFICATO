@@ -129,7 +129,7 @@ EXAM_CONFIG.update({
     81: "off",
     82: "off",
     83: "on",
-    84: "off",
+    84: "on",
     85: "off",
     86: "off",
     87: "on",
